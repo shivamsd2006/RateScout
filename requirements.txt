@@ -1,9 +1,7 @@
-langchain>=1.0.0
-
-langchain-core>=1.0.0
-
-langchain-google-genai>=2.0.0
-
-tavily-python>=0.5.0
-
-python-dotenv>=1.0.0
+streamlit
+langchain
+langchain-groq
+langgraph
+tavily-python
+pydantic
+python-dotenv
