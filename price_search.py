@@ -64,36 +64,133 @@ class llm_scrap_url(BaseModel):
     price_query :str = Field(max_length = 200)
 
 
+
+COMPARISON_SITES = [
+    "best agencies", "best companies", "top 10", "top 5", "top 20",
+    "top companies", "top agencies", "top firms", "list of",
+    "compare ", "comparison", "difference between", "vs ",
+    "cost guide", "average cost in", "/blog/", "directory",
+]
+
+PRICE_REGEX = re.compile(
+    r"(?:₹|rs\.?|inr|\$|usd)\s?\d[\d,\.]*(?:\s?[kKlL]|(?:\s?(?:thousand|lakh|lakhs)))?|"
+    r"\d[\d,\.]*\s?(?:/-|inr|rs\.?|usd|lakhs?|per\s?(?:month|hour|page|project))",
+    re.IGNORECASE,
+)
+
+def is_fake(item: dict) -> bool:
+    """Returns True if a Tavily result is a directory, listicle, or comparison blog."""
+    url = (item.get("url") or "").lower()
+    title = (item.get("title") or "").lower()
+    content = (item.get("content") or item.get("raw_content") or "")[:500].lower()
+
+    if any(domain in url for domain in JUNK_DOMAINS):
+        return True
+
+    combined_text = f"{url} {title} {content}"
+    return any(pattern in combined_text for pattern in COMPARISON_SITES)
+
+
+def extract_price(raw_text: str, max_chars: int = 550) -> str:
+    """Scans full scraped page and returns ONLY sentences/lines with real prices.
+    Returns empty string '' if no prices exist (truncating useless fluff)."""
+    if not raw_text:
+        return ""
+    chunks = re.split(r"[\n\r]+|(?<=\.)\s+", raw_text)
+    matched_lines = []
+
+    for line in chunks:
+        clean_line = re.sub(r"\s+", " ", line).strip()
+        if len(clean_line) > 8 and PRICE_REGEX.search(clean_line):
+            matched_lines.append(clean_line)
+
+    if not matched_lines:
+        return ""
+
+    return " | ".join(matched_lines)[:max_chars]
+
+
+
 @tool(args_schema= llm_search_input)
-def search(query: str,location:str) -> str:
+def search(query: str, location: str) -> str:
     """Search ONCE for official tech agencies offering pricing in a specific location.
     Use ONLY in BRANCH 4 when both tech service domain and location are clear."""
     try:
-        query = f"{query} agency company pricing packages in {location}"
-        response = tavily.search(query=query,  search_depth = "basic",max_results = 5, chunks_per_source = 2,include_raw_content = False,exclude_domains=JUNK_DOMAINS)
+        search_query = f"{query} agency company pricing packages in {location} -top -best -directory -blog"
+        response = tavily.search(
+            query=search_query,
+            search_depth="basic",
+            max_results=8, 
+            chunks_per_source=2,
+            include_raw_content=False,
+            exclude_domains=JUNK_DOMAINS,
+        )
         results = response.get("results", [])
         if not results:
             return "<tool_output>NO_RESULTS_FOUND</tool_output>"
-        lines = [f"Title: {r.get('title','')[:70]} | URL: {r.get('url','')} | Snippet: {r.get('content','')[:250]}" for r in results]
-        return "<tool_output>\n" + "\n".join(lines) + "\n</tool_output>"
+
+        official_with_price = []
+        official_without_price = []
+
+        for r in results:
+            if is_fake(r):
+                continue
+
+            title = (r.get("title") or "")[:40]
+            url = r.get("url") or ""
+            snippet = re.sub(r"\s+", " ", (r.get("content") or "")).strip()[:220]
+            if PRICE_REGEX.search(snippet):
+                official_with_price.append(
+                    f"Title: {title} | URL: {url} | PriceInSnippet: YES | Snippet: {snippet}"
+                )
+            else:
+                official_without_price.append(
+                    f"Title: {title} | URL: {url} | PriceInSnippet: CHECK_WITH_SCRAP | Snippet: {snippet}"
+                )
+
+        final_lines = (official_with_price + official_without_price)[:4]
+        if not final_lines:
+            return "<tool_output>NO_OFFICIAL_AGENCIES_FOUND: Only comparison directories appeared. Stop calling tools.</tool_output>"
+
+        return "<tool_output>\n" + "\n".join(final_lines) + "\n</tool_output>"
+
     except Exception as e:
-        return f"<tool_output>Search TOOL_ERROR: Search service unavailable. Stop calling tools,explicitly output error and set status='error'.{str(e)}</tool_output>"
+        return f"<tool_output>Search TOOL_ERROR: Search service unavailable. Stop calling tools and set status='error'. {str(e)}</tool_output>"
+
 
 @tool (args_schema= llm_scrap_url)
-def scrap(search_urls: list[str],price_query: str):
-    """Extract pricing details ONCE from 1 to 3 official company URLs returned by `search`."""
+def scrap(search_urls: list, price_query: str) -> str:
+    """Extract verified pricing details ONCE from 1 to 3 official company URLs returned by `search`."""
     try:
-        url = [str(u) for u in search_urls][:3]
-        scraped_data = tavily.extract(urls=url,query=price_query,chunks_per_source=4, extract_depth="advanced")
+
+        scraped_data = tavily.extract(
+            urls=search_urls,
+            query=price_query,
+            chunks_per_source=4,
+            extract_depth="advanced",
+        )
         results = scraped_data.get("results", [])
         if not results:
             return "<tool_output>SCRAPE_EMPTY: Use search snippets or 'Not publicly listed'.</tool_output>"
-        blocks = [f"URL: {r.get('url','')} | Data: {(r.get('raw_content') or '')[:700]}" for r in results]
-        return "<tool_output>\n" + "\n---\n".join(blocks) + "\n</tool_output>"
+
+        verified_blocks = []
+        for r in results:
+            if is_fake(r):
+                continue
+
+            price = extract_price(r.get("raw_content") or "", max_chars=550)
+            if price:
+                verified_blocks.append(f"URL: {r.get('url', '')} | VerifiedPricing: {price}")
+        if not verified_blocks:
+            return (
+                "<tool_output>NO_PUBLIC_PRICES_LISTED: Scraped official sites require custom quotes. "
+                "Use 'Not publicly listed' for VerifiedRate_INR and STOP calling tools.</tool_output>"
+            )
+
+        return "<tool_output>\n" + "\n---\n".join(verified_blocks) + "\n</tool_output>"
+
     except Exception as e:
-        return f"<tool_output>Scrap TOOL_ERROR: Scrape unavailable. Stop calling tools and output the error explicitly.{str(e)}</tool_output>"
-
-
+        return f"<tool_output>Scrap TOOL_ERROR: Scrape unavailable. Stop calling tools and output error. {str(e)}</tool_output>"
 
 
 class table_format(BaseModel):
