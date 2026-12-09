@@ -9,7 +9,6 @@ from langchain_groq import ChatGroq
 from langchain.agents.middleware import SummarizationMiddleware
 from pydantic import BaseModel, Field, HttpUrl
 from typing import Literal
-
 from langchain.agents.structured_output import ToolStrategy
 import re
 
@@ -35,7 +34,7 @@ if not GROQ_API_KEY:
 
 tavily = TavilyClient(api_key=SEARCH_API)
 
-llm = ChatGroq(model="qwen/qwen3.8-27b", temperature=0.7, max_tokens=10000,reasoning_format="parsed",reasoning_effort="medium", max_retries=3)
+llm = ChatGroq(model="qwen/qwen3.8-27b", temperature=0.4, max_tokens=10000,reasoning_format="parsed",reasoning_effort="high", max_retries=3)
 
 
 
@@ -61,7 +60,7 @@ class llm_search_input(BaseModel):
     location : str = Field(max_length = 100,description="Target city or country, e.g., 'India' or 'Dehradun'.")
 
 class llm_scrap_url(BaseModel):
-    search_urls: list[HttpUrl]=Field(min_length=1, max_length=3, description="1 to 3 official agency URLs.")
+    search_urls: list[HttpUrl]=Field(min_length=1, max_length=10, description="1 to 6 official agency URLs.")
     price_query :str = Field(max_length = 200)
 
 
@@ -79,6 +78,13 @@ PRICE_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+CTA_REGEX = re.compile(
+    r"\b(?:book\s+a\s+(?:demo|call|consultation)|custom\s+quote|fixed\s+quote|"
+    r"request\s+a\s+quote|contact\s+(?:us|sales)\s+for\s+pricing|sign\s+up\s+for\s+pricing|"
+    r"get\s+a\s+quote|pricing\s+upon\s+request|schedule\s+a\s+call)\b",
+    re.IGNORECASE,
+)
+
 def is_fake(item: dict) -> bool:
     """Returns True if a Tavily result is a directory, listicle, or comparison blog."""
     url = (item.get("url") or "").lower()
@@ -92,36 +98,45 @@ def is_fake(item: dict) -> bool:
     return any(pattern in combined_text for pattern in COMPARISON_SITES)
 
 
-def extract_price(raw_text: str, max_chars: int = 550) -> str:
-    """Scans full scraped page and returns ONLY sentences/lines with real prices.
-    Returns empty string '' if no prices exist (truncating useless fluff)."""
+def extract_price(raw_text: str, max_chars: int = 400) -> str:
     if not raw_text:
-        return ""
+        return "No public pricing listed on page."
+
     chunks = re.split(r"[\n\r]+|(?<=\.)\s+", raw_text)
-    matched_lines = []
+    price_lines = []
+    cta_lines = []
 
     for line in chunks:
         clean_line = re.sub(r"\s+", " ", line).strip()
-        if len(clean_line) > 8 and PRICE_REGEX.search(clean_line):
-            matched_lines.append(clean_line)
+        if len(clean_line) <= 8:
+            continue
 
-    if not matched_lines:
-        return ""
+        if PRICE_REGEX.search(clean_line):
+            price_lines.append(clean_line)
+        elif CTA_REGEX.search(clean_line):
+            cta_lines.append(clean_line)
 
-    return " | ".join(matched_lines)[:max_chars]
+    if price_lines:
+        return " | ".join(price_lines)[:max_chars]
+
+    if cta_lines:
+        return f"Quote-based (No public rate): {cta_lines[0][:80]}"
+
+    return "No public pricing listed on page."
 
 
 
 @tool(args_schema= llm_search_input)
 def search(query: str, location: str) -> str:
-    """Search ONCE for official tech agencies offering pricing in a specific location.
+    """Search ONCE for official tech agencies/firms/companies offering pricing in a specific location.
     Use ONLY in BRANCH 4 when both tech service domain and location are clear."""
     try:
         search_query = f"{query} agency company pricing packages in {location} -top -best -directory -blog"
+        print(f"Search query\n: {search_query}")
         response = tavily.search(
             query=search_query,
             search_depth="basic",
-            max_results=8, 
+            max_results=10, 
             chunks_per_source=2,
             include_raw_content=False,
             exclude_domains=JUNK_DOMAINS,
@@ -161,11 +176,12 @@ def search(query: str, location: str) -> str:
 
 @tool (args_schema= llm_scrap_url)
 def scrap(search_urls: list, price_query: str) -> str:
-    """Extract verified pricing details ONCE from 1 to 3 official company URLs returned by `search`."""
+    """Extract verified pricing details ONCE from 1 to 10 official company URLs returned by `search`."""
     try:
+        clean_urls = [str(u) for u in search_urls][:6]
 
         scraped_data = tavily.extract(
-            urls=search_urls,
+            urls=clean_urls,
             query=price_query,
             chunks_per_source=4,
             extract_depth="advanced",
@@ -205,7 +221,7 @@ class table_format(BaseModel):
 class Output(BaseModel):
     status: Literal["success", "clarification_needed", "out_of_scope", "advisory_only"] = Field(description="The status of the request processing.")
     analysis_and_recommendation: str = Field(description="Step-by-step pricing approach explanation and recommendation, OR refusal/clarifying question.")
-    agencies: list[table_format] = Field(min_length=0, max_length=3, description="List of agencies with their pricing details.")
+    agencies: list[table_format] = Field(min_length=0, max_length=6, description="List of agencies with their pricing details.")
 
 
 def reserchAgent():
@@ -245,15 +261,15 @@ BRANCH 3 — PRICING STRATEGY / ADVISORY ONLY:
 BRANCH 4 — COMPETITOR PRICING RESEARCH:
 - Condition: Both an allowed tech domain and a specific location are clear.
 - Step 1: Call `search` ONCE for official companies/agencies in that domain and location.
-- Step 2: Select 1 to 3 official company/agency URLs from <tool_output> (select ONLY direct company domains; skip directories, blogs, and marketplaces) and call `scrap` ONCE.
-- Step 3: If no agencies exist or tools fail, stop immediately and explain why in "analysis_and_recommendation".
-- Step 4: Output 1 to 3 agencies in the JSON format below, and include a brief step-by-step comparison of pricing approaches plus your recommendation inside "analysis_and_recommendation".
+- Step 2: Select 1 to 8 official company/agency URLs from <tool_output> (select ONLY direct company domains; skip directories, blogs, and marketplaces) and call `scrap` ONCE.
+- Step 3: If no agencies exist or tools fail, stop immediately.
+- Step 4: Output 1 to 6 agencies in the JSON format below, and include a brief Executive B2B marketing breakdown of how these agencies/firms position and package their offers "analysis_and_recommendation".
 </decision_flow>
 <output_format>
 Respond ONLY with valid JSON matching this exact structure (no markdown fences, no text outside the JSON object):
 {
   "status": "success | clarification_needed | out_of_scope | advisory_only",
-  "analysis_and_recommendation": "Step-by-step pricing approach explanation and recommendation, OR refusal/clarifying question.",
+  "analysis_and_recommendation": "Executive B2B marketing breakdown of how these agencies position and package their offers, OR refusal/clarifying question.",
   "agencies": [
     {
       "name": "Agency Name",
